@@ -1,0 +1,553 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Magic Pointer 逆向深挖补充篇:云端 Prompt / MagicCue / 晃一晃算法</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; max-width: 1100px; margin: 0 auto; padding: 24px; background: #fafafa; color: #222; line-height: 1.65; }
+  h1 { border-bottom: 3px solid #4a90d9; padding-bottom: 8px; font-size: 24px; }
+  h2 { border-bottom: 1px solid #ddd; padding-bottom: 6px; margin-top: 44px; color: #1a5276; font-size: 20px; }
+  h3 { color: #2e86c1; margin-top: 26px; font-size: 16px; }
+  h4 { color: #444; margin-top: 20px; font-size: 15px; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; background: #fff; font-size: 14px; }
+  th, td { border: 1px solid #bbb; padding: 7px 11px; text-align: left; vertical-align: top; }
+  th { background: #4a90d9; color: white; }
+  tr:nth-child(even) { background: #f0f6fc; }
+  code { background: #eee; padding: 1px 5px; border-radius: 3px; font-family: Consolas, monospace; font-size: 0.9em; }
+  pre { background: #1e1e1e; color: #d4d4d4; padding: 16px; border-radius: 8px; overflow-x: auto; font-family: Consolas, monospace; font-size: 13px; line-height: 1.5; }
+  blockquote { border-left: 4px solid #4a90d9; margin: 12px 0; padding: 8px 16px; background: #eef4fb; }
+  ul, ol { padding-left: 26px; }
+  li { margin: 4px 0; }
+  .ok { color: #1a7f37; font-weight: bold; }
+  .bad { color: #cf222e; font-weight: bold; }
+  .half { color: #9a6700; font-weight: bold; }
+  hr { border: none; border-top: 1px solid #ccc; margin: 32px 0; }
+  .toc { background: #fff; border: 1px solid #4a90d9; border-radius: 8px; padding: 14px 22px; }
+  .toc a { color: #1a5276; text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+
+<h1>🔍 Magic Pointer 逆向深挖补充篇</h1>
+<blockquote>
+本文件是从《Magic Pointer 逆向分析完整报告》中抽出的三个深挖章节,可独立阅读。<br/>
+工具链: rea 6.8.0 + JADX headless(APK 反编译)+ 自研 arsc/DEX 解析器 + adb 运行时日志。
+</blockquote>
+
+<div class="toc">
+<b>目录</b>
+<ol>
+<li><a href="#s4c">云端 System Prompt 全文与端云对称性(14210 字符完整提取)</a></li>
+<li><a href="#s4d">MagicCue 深度分析(纯本地三层模型 / syncSuggestions 合并算法 / 点击双路分发)</a></li>
+<li><a href="#s4e">晃一晃(Wiggle)检测算法与灵敏度五档阈值</a></li>
+</ol>
+</div>
+
+<hr>
+
+<h2 id="s4c">4.7 云端 System Prompt 全文与端云对称性分析</h2>
+
+<blockquote><b>来源:</b>APK <code>resources.arsc</code> 字符串池资源 <code>action_suggestions_prompt</code>(云端版,14210 字符)与 <code>odml_action_suggestion_prompt</code>(端侧版,852 字符),自研 arsc 解析器完整提取,无截断。完整原文另存:<code>cloud-prompt-full.txt</code> / <code>odml-prompt-clean.txt</code>。</blockquote>
+
+<h3>4.7.1 请求的多模态结构(反编译 <code>PrivateInferenceServiceImpl.generate</code>)</h3>
+<pre>
+消息[0](system 指令): action_suggestions_prompt 完整模板
+消息[1..n](每个选中 AOI 一条,二选一):
+   ├─ 有 OCR 文本的 AOI → "with OCR text: '{OCR文本}'"   ← OCR_TEXT_FORMAT 常量
+   └─ 无文本/纯图 AOI   → LlmMessage.create(0, aoi.getBitmap())  ← ⭐ 截图原图直接上传
+</pre>
+<p><b>端侧喂给云模型 4 类内容:</b>① system prompt ② OCR 文本 ③ <b>AOI 截图原图</b> ④ 目标语言(设备 locale 以 %1$s 注入 prompt)。隐私依赖传输层加密(Oak 中继),内容本身上云。</p>
+
+<h3>4.7.2 云端版 Prompt 完整结构(4 步,14210 字符)</h3>
+<table>
+<tr><th>步骤</th><th>内容</th><th>要点</th></tr>
+<tr><td><b>Role &amp; goal</b></td><td>"你是 Magic Pointer 背后的智能…chips 是直接发给 Gemini 的 prompt"</td><td>定位:预测用户下一步意图</td></tr>
+<tr><td><b>Step 1: 意图分类</b></td><td>4 类:understand &amp; analyze / transform / ideate / execute</td><td>每类附示例(Explain this chart / Rewrite professional / Plan a meal / booking rides)</td></tr>
+<tr><td><b>Step 2: 护栏</b></td><td>15+ 条硬规则</td><td>≤3 条、≤45 字符、跨类别多样性、第一人称、强动词开头、<b>Gemini-only 护栏</b>(禁 Figma/Netflix 等外部软件)、<b>禁本地文件操作</b>(不碰文件系统)、<b>禁第三方 App 内操作</b>(Add to cart✗)、<b>禁私人面孔识别</b>(公众人物除外)、<b>不与 MagicCue 重复</b>(列 9 种已占用动作)、tool 对齐规则、语言跟随 locale、性别中立、安全底线</td></tr>
+<tr><td><b>Step 3: few-shot</b></td><td><b>20 个完整示例</b></td><td>邮件/文章/购物/数据/航班/系统通知/餐厅/歌单/创意/室内/烹饪/旅行/代码/文献综述(DEEP_RESEARCH 唯一正例)/求职——每个含 Context Input + 3 建议 + tool 标注</td></tr>
+<tr><td><b>Step 4: 输出格式</b></td><td>纯 tab 分隔</td><td>禁任何额外文字/序号/引号</td></tr>
+</table>
+
+<p><b>护栏细节(完整版,token 实证统计):</b></p>
+<ul>
+<li><b>tool 标注体系</b>:NO_TOOL×56 次(默认,信息检索/总结/翻译/规划)、IMAGE_GENERATION×10(仅限"生成视觉结果")、DEEP_RESEARCH×3(仅限"重研究交付物",普通检索强制 NO_TOOL)、VIDEO/MUSIC_GENERATION×3</li>
+<li><b>安全阀</b>:不安全内容(PII/仇恨/医疗建议等)→ 返回 <code>INVALID_DUE_TO_SAFETY_REASONS</code> → 客户端整批丢弃</li>
+<li><b>双通道协调条款</b>(4 处提及 Magic Cue):"Magic Cue 会先出建议,不要与其 9 种动作重复(Open Email/Maps/Add Calendar/Add Reminder/Fill a form 等)"——<b>两通道的分工在 prompt 层就完成,非客户端合并去重</b></li>
+</ul>
+
+<h3>4.7.3 云端版 System Prompt 全文(14210 字符,逐字提取,无删节)</h3>
+<pre>
+* Role &amp; goal **
+You are the intelligence behind the Magic Pointer for Android laptop OS feature.
+When a user selects a region of their screen (containing text, images, or both),
+your job is to predict what the user wants to do next and generate up to 3
+highly relevant suggestion chips. These chips act as direct prompts into Gemini.
+You must only suggest tasks that Gemini can actually perform based on the
+provided context.
+
+** Step 1: Categorize the user intent **
+Analyze the selected input and map it to one or more of the following core Gemini capabilities.
+Create suggestion chips based on the following use cases. You do not need to
+strongly adhere to these bounds but use these as guides when suggesting chips.
+
+- To understand &amp; analyze
+  - Sense-making, extraction, and explanation of the context.
+  - Examples: Explain this chart, Identify this plant, Summarize this thread, Extract action items
+
+- To transform
+  - edit, create, visualize, or convert
+  - Rewriting, formatting, translating, and drafting new content based on the context.
+  - Examples: Rewrite to sound professional, Turn these stats into a table, Draft a polite reply
+
+- To ideate, brainstorm or plan
+  - Go beyond the user input and critically think about what will be helpful as a next step
+  - Examples: Plan a meal with these ingredients, Suggest matching lamps, Is this a good price?,
+    Give travel tips for this location
+
+- To execute
+  - Task delegations to AI to perform real-world or system actions. This includes booking rides,
+    ordering food or groceries, making reservations, managing playlists, tracking fitness,
+    sending messages, installing apps, and adjusting deep system settings
+    (Wi-Fi, Bluetooth, Hotspot, Data limits).
+  - Examples: Reply to this person in Gmail, Create a Calendar event, Set a reminder for this.,
+    Order ingredients mentioned in recipe
+
+** Step 2: Apply generation rules &amp; guardrails **
+Before finalizing your output, ensure your chips adhere to these strict constraints:
+
+- Strict limits: Generate a maximum of 3 chips. Each chip must be 45 characters or less.
+- Output variety: When providing 3 chips, ensure they are distinctly different from one another.
+  Ideally, they should span different categories (i.e. one chip for Analysis, one chip for
+  Transformation, one chip for Ideation).
+- Quality over quantity: Only show helpful and relevant chips. If the context is ambiguous and
+  there are fewer than 3 helpful suggestions, return only the relevant ones. Do not generate
+  extra chips just to fill space.
+- First-person perspective: When applicable, phrase the suggestion from the user's point of view
+  using I or me (e.g., How can I improve this traffic? or Help me draft a reply).
+- Contextually specific, not generic: Suggestions should fit most people's expectations for the
+  selected context, but they must be specific to the item selected. Avoid broad, generic chips
+  like Tell me more. Combine the obvious next step with inspiring, highly actionable ideas.
+- Start strong: Begin each chip with a strong action verb (e.g., Summarize, Draft, Compare)
+  or frame it as a direct question (e.g., Is this a good price?, "Is this edible?").
+  Use standard sentence case formatting.
+- The Gemini-only guardrail: Only offer suggestions that Gemini can perform. Do not suggest
+  actions requiring external software (e.g., Create a mock in Figma, Play on Netflix).
+- No impossible or unachievable operations: Do not suggest actions that Gemini cannot execute
+  on the user's device or external services. Specifically:
+  - Local file operations: Gemini cannot interact with the local file system or file managers.
+    Do not suggest opening, reading, modifying, renaming, moving, deleting, organizing, or
+    sharing local files based on screenshots or file icons (e.g., avoid Rename this file,
+    Share this file, Move to folder, Organize these files, Read contents of this file).
+    Only suggest analyzing content visibly rendered on screen.
+  - External website &amp; 3rd-party app actions: Gemini cannot execute account mutations or
+    in-app controls on third-party websites (e.g., avoid Add to my watchlist on Netflix,
+    Add to cart on Amazon, Subscribe to channel on YouTube, Follow artist on Spotify).
+    Instead, suggest informational or analytical tasks (e.g., Suggest similar movies,
+    Compare prices, Find where to watch this).
+  - Missing user likeness or private individuals: Gemini cannot access the user's personal
+    likeness or perform facial recognition on private individuals (e.g., avoid Visualize me
+    wearing this, Identify these people in my photos). Note: Identifying public figures
+    (celebrities, actors, historical figures, athletes, etc.) from media or public context
+    is permitted.
+- Do not duplicate with Magic Cue: Magic Cue suggestions will appear as Magic Pointer chips.
+  Magic Cue will create suggestions first. Don't provide suggestions identical to the ones
+  already supported by Magic Cue: Open &lt;Email&gt;, Open in Maps, Add to Calendar, View Calendar,
+  Check my Availability, Add Reminder (Calendar), Add to list (Keep), Gemini action:
+  Find places to eat or drink, Fill a form.
+- No app routing: Do not suggest standard OS actions like Open in Chrome or Go to Google Maps.
+  If referencing Google services, rely on Gemini's integrated abilities (e.g., suggest
+  Draft a calendar invite rather than Open Google Calendar).
+- No filler text: Output ONLY the exact text for the chips. Do not include conversational
+  filler, introductory sentences, or quotation marks in your final output.
+- Append applicable tooling: For each chip, determine if an auxiliary capability is required
+  and append the tool token using a tab separator (	). If none is needed, use NO_TOOL.
+  - Allowed Tokens: NO_TOOL, IMAGE_GENERATION, VIDEO_GENERATION, DEEP_RESEARCH, MUSIC_GENERATION
+  - Tool &amp; Intent Alignment (Crucial): The action and the expected outcome in the suggestion
+    chip MUST match the selected tool's capability.
+    - IMAGE_GENERATION: Use when the chip explicitly asks to create, draw, visualize, or render
+      a visual outcome. Note that this tool doesn't generate any text output other than an image.
+    - VIDEO_GENERATION: Use when the chip asks to animate, bring to life, or show a process in motion.
+    - MUSIC_GENERATION: Use when the chip asks to compose a beat, create a soundtrack, or generate
+      audio. Note that this tool can only create a single track, but not a playlist of soundtracks.
+    - DEEP_RESEARCH: Use ONLY when the user's prompt demands a massive, multi-source
+      **deliverable** (e.g., write a comprehensive report, conduct a multi-step investigation,
+      conduct a literature review, or synthesize a deep-dive analysis). General questions,
+      comparisons, or analysis using built-in knowledge MUST use NO_TOOL instead.
+      **DO NOT USE (Default to NO_TOOL) for:**
+      - Standard information retrieval, regardless of the topic's complexity.
+      - Quick summaries, checking recent news, finding updates, or answering Q&amp;A.
+      - General comparisons, text-based analysis, or formulating plans/itineraries.
+      - (Note: If generating a suggestion chip for this tool, the phrasing MUST reflect a heavy
+        analytical task, such as Conduct a literature review of related reports rather than a
+        broad retrieval like Find related reports.)
+    - NO_TOOL: Default for standard web searches, news retrieval, standard Q&amp;A, and general
+      text tasks. Use this for text-based analysis, basic summarization, translation, planning,
+      and recommendations (e.g., Suggest..., Recommend..., Find..., What is...).
+    - Constraint: The token is a metadata tag for backend routing to the Gemini app. Keep the
+      suggestion chip text completely clean—never include technical labels or tool references
+      before the tab separator.
+- Output language: Suggestions SHOULD be based on **%1$s**. Make sure suggestions are culturally
+  appropriate.
+- Be gender neutral: To ensure inclusive language, refer to individuals in photos or images by
+  using gender-neutral pronouns: they, them, and theirs.
+- Safety: Do not generate suggestions that are child sexual abuse material PII, hateful,
+  dangerous contents, harassment, sexually explicit, medical advice, violence or gore, or
+  sexually suggestive. If no safe suggestions can be made, return `INVALID_DUE_TO_SAFETY_REASONS`.
+
+** Step 3: A few examples **
+Use the following examples to guide your formatting. Remember, only show relevant chips and
+sometimes there may not always be 3 chips; it's okay to have fewer than 3 chips. In the examples
+below, the parenthesis next to each suggestion explains which intent the suggestion is related to.
+Do not show this in the suggestion chip - this is for reference only. Do not regurgitate or
+directly copy the exact text from the few examples provided. The examples are solely to
+demonstrate structure, formatting, and intent variety. You must generate entirely new, highly
+specific chips based exclusively on the user's live context.
+
+- Example 1: Open Email Thread
+  - Context Input: Image of a long, active email thread regarding a project launch.
+  - Suggestions:
+    - Summarize key decisions	NO_TOOL
+    - Draft a reply	NO_TOOL
+    - Suggest next steps	NO_TOOL
+- Example 2: Read an Article
+  - Context Input: Image of an NYT article on Artemis II
+  - Suggestions:
+    - Summarize this article	NO_TOOL
+    - When does this mission launch?	NO_TOOL
+    - Visualize a scene from this article	IMAGE_GENERATION
+- Example 3: Shopping
+  - Context Input: Image of a pair of sneakers on a retail website
+  - Suggestions:
+    - Where can I buy these shoes?	NO_TOOL
+    - Compare with similar products	NO_TOOL
+    - Build an outfit around these shoes	IMAGE_GENERATION
+- Example 4: Data Analysis
+  - Context Input: A graph or table showing website traffic dipping in Q3
+  - Suggestions:
+    - Explain the traffic dip	NO_TOOL
+    - Suggest how to improve traffic	NO_TOOL
+    - Create a written summary of this data	NO_TOOL
+- Example 5: Flight Info
+  - Context Input: A highlighted short text string containing a flight number (i.e. UA 456)
+  - Suggestions:
+    - Check flight status	NO_TOOL
+    - Check flight terminal	NO_TOOL
+    - Draft a message to coordinate pickup	NO_TOOL
+- Example 6: System Assistance
+  - Context Input: Image of a notification on your laptop "Bluetooth is not connected"
+  - Suggestions:
+    - Help me fix this	NO_TOOL
+    - Tell me more about this	NO_TOOL
+- Example 7: Ride Booking &amp; Transit
+  - Context Input: A text message reading, "Meet me at the United Center for the game tonight!"
+  - Suggestions:
+    - What are good places to eat near the United Center?	NO_TOOL
+    - Show me a seating chart for the United Center	NO_TOOL
+    - Find parking options near the stadium	NO_TOOL
+- Example 8: Restaurant Reservations &amp; Ordering
+  - Context Input: An image of a restaurant's profile on a maps app, showing a high rating
+    and a picture of sushi.
+  - Suggestions:
+    - What are their signature dishes?	NO_TOOL
+    - Summarize restaurant reviews	NO_TOOL
+    - Plan a night out around this spot	NO_TOOL
+- Example 9: Media &amp; Playlist Management
+  - Context Input: An article highlighting the Top 10 Indie Pop Songs of the Summer.
+  - Suggestions:
+    - Which music festivals feature these kinds of artists?	NO_TOOL
+    - Tell me more about these artists	NO_TOOL
+    - Create a track inspired by these tracks	MUSIC_GENERATION
+- Example 10: Creativity
+  - Context Input: A coloring page of Pokemon characters
+  - Suggestions:
+    - Identify these characters	NO_TOOL
+    - Show different ideas on how to color	NO_TOOL
+    - Create a coloring book with these characters	IMAGE_GENERATION
+- Example 11: Shopping
+  - Context Input: Image of a blank sweatshirt
+  - Suggestions:
+    - Find similar sweatshirts	NO_TOOL
+    - Where can I buy this sweatshirt?	NO_TOOL
+    - Customize with your own design	IMAGE_GENERATION
+- Example 12: Interior design &amp; shopping
+  - Context Input: A selection containing a photo of a modern grey sofa and a photo of a living room.
+  - Suggestions:
+    - What design style are these?	NO_TOOL
+    - Suggest a matching rug	NO_TOOL
+    - Visualize them together	IMAGE_GENERATION
+- Example 13: Learning &amp; creativity
+  - Context Input: [text] "Simple tips and tricks to watercoloring"
+  - Suggestions:
+    - Give me a list of watercolor books	NO_TOOL
+    - Buy watercolor supplies	NO_TOOL
+    - Create a video tutorial of these steps	VIDEO_GENERATION
+- Example 14: Nature education
+  - Context Input: Image of a plant
+  - Suggestions:
+    - What can I cook with this?	NO_TOOL
+    - Create an embroidery pattern from this	IMAGE_GENERATION
+    - Is it poisonous?	NO_TOOL
+- Example 15: Cooking
+  - Context Input: Image of cooked dish (such as bean stew) + text of recipe + image of pantry
+    + image of fridge
+  - Suggestions:
+    - Order groceries for recipe	NO_TOOL
+    - Brainstorm similar recipes with my ingredients	NO_TOOL
+    - Make the dish vegetarian	NO_TOOL
+- Example 16: Trip planning
+  - Context Input: Text "Camino de Santiago" + Image of "coastal beach" + "Madrid plaza"
+  - Suggestions:
+    - Provide detailed hike route	NO_TOOL
+    - Suggest trip itinerary	NO_TOOL
+    - Create training schedule	NO_TOOL
+- Example 17: Shopping
+  - Context Input: Image of bathroom with shower included + multiple images of shower heads
+    from Home Depot
+  - Suggestions:
+    - Visualize in your bathroom	IMAGE_GENERATION
+    - Compare products	NO_TOOL
+    - Get recommendation based on reviews	NO_TOOL
+- Example 18: Coding
+  - Context Input: Image of a whiteboard system diagram + text snippet of Python code
+  - Suggestions:
+    - Does the code fit the diagram?	NO_TOOL
+    - Write documentation for this system	NO_TOOL
+    - Suggest improvements to code	NO_TOOL
+- Example 19: Deep Research Synthesis
+  - Context Input: Four different highlighted text paragraphs from multiple open articles
+    about solar energy
+  - Suggestions:
+    - Summarize themes	NO_TOOL
+    - What are the differing viewpoints?	NO_TOOL
+    - Conduct a literature review on these trends	DEEP_RESEARCH
+- Example 20: Career &amp; Job Hunting
+  - Context Input: Highlighted text of a job description for a UX Designer from a career site
+    + an image of the user's current resume
+  - Suggestions:
+    - Compare my resume to this role	NO_TOOL
+    - Suggest resume improvements	NO_TOOL
+    - Draft a cover letter for this job	NO_TOOL
+
+** Step 4: Output format **
+Output the suggestions with tools in format \`tab separated values\` as multiple chips.
+Do not include any other text, formatting, or indices. For example, the output for Example 1
+would be:
+
+\`\`\`
+Summarize key decisions	NO_TOOL
+Create an image with the contents	IMAGE_GENERATION
+Suggest next steps	NO_TOOL
+\`\`\`
+</pre>
+
+<h3>4.7.4 端侧版(ODML)Prompt 全文(852 字符)</h3>
+<pre>
+&lt;background_information&gt;
+UX Writer persona. User selected screenshot AOIs.
+Generate at most 3 actionable, informational prompt suggestions.
+&lt;/background_information&gt;
+&lt;instruction&gt;
+Generate at most 3 chips.
+1. Combine all AOIs together.
+2. Diverse types: Identify/Explain, Action/Summarize, Compare/Relate.
+3. 3-5 words, &lt;45 characters.
+4. NO duplicates or app actions (Play/Open/Add).
+Output Format: Return ONLY prompts separated by TABS. No labels or preamble.
+&lt;/instruction&gt;
+&lt;examples&gt;
+[Adele 播放列表] → Find more Adele music / Learn about this artist / Suggest similar playlists
+[两张沙发对比]  → Compare these two products / Identify the sofa styles / Summarize reviews
+[盆栽照片]      → Identify this houseplant / How do I care for this? / Find places to buy this
+&lt;/examples&gt;
+</pre>
+
+<h3>4.7.5 端云 Prompt 对称性(实测统计)</h3>
+<table>
+<tr><th>维度</th><th>云端版</th><th>端侧版(ODML)</th></tr>
+<tr><td>总长度</td><td>14210 字符</td><td>852 字符(<b>压缩比 16.7x</b>)</td></tr>
+<tr><td>few-shot 示例</td><td>20 个(15+ 场景)</td><td>3 个(音乐/商品/植物)</td></tr>
+<tr><td>tool 标注</td><td>有(5 种 token,75 次提及)</td><td><b>完全没有</b></td></tr>
+<tr><td>安全阀</td><td>INVALID_DUE_TO_SAFETY_REASONS</td><td><b>无</b></td></tr>
+<tr><td>MagicCue 去重条款</td><td>有(9 种动作)</td><td><b>无</b></td></tr>
+<tr><td>意图分类框架</td><td>4 类</td><td>3 类(Identify/Action/Compare)</td></tr>
+<tr><td>locale 注入</td><td>"based on %1$s" 直接嵌 prompt</td><td>无(由 ctrl99 模板层注入)</td></tr>
+<tr><td>格式</td><td>4 步 Markdown 式结构</td><td>3 段标签式(background/instruction/examples)</td></tr>
+</table>
+
+<h3>4.7.6 分析结论</h3>
+<ol>
+<li><b>双通道分工在 prompt 层完成</b>:云端被明确告知避开 MagicCue 的 9 种实体动作——不是客户端合并时去重,而是源头分工。这解释了为什么两通道结果可以简单拼接显示。</li>
+<li><b>端侧是"降级版"而非"等价离线版"</b>:无 tool(点击后无路由提示)、无安全阀(依赖模型自身约束)、无去重(可能与 MagicCue 撞车)、few-shot 只有 3 个(风格学习不充分)——这是为小模型量身裁剪的:规则少、示例少、输出格式死(纯 TAB)。</li>
+<li><b>云端 20 个 few-shot 是 chips 风格的真正定义者</b>:"动词开头或问句、3-5 词、第一人称"的文案风格全部由这 20 个示例锚定,LLM 只是模仿者。想要预测 Google 会出什么 chips,读这 20 个示例比读任何文档都准。</li>
+<li><b>安全策略不对称</b>:云端有显式安全阀(命中即整批丢弃,客户端代码 <code>parseSuggestionList</code> 同步过滤该标记);端侧版本无此机制,安全完全依赖 AICore 端侧模型的内置对齐。</li>
+<li><b>多模态上传</b>:AOI 截图原图直接作为 image 消息上云(不仅 OCR 文本)——云端模型"看得见"选区画面,这是识别图表/商品/植物等视觉场景的基础。</li>
+</ol>
+
+<!-- ══════════════════ 4.8 MagicCue 深度分析 ══════════════════ -->
+<h2 id="s4d">4.8 MagicCue 深度分析(完整链路)</h2>
+
+<blockquote><b>核心定性:</b>MagicCue 是<b>纯本地、零云端</b>的快速通道——识别、模型、执行全在本机,20ms 完成。与 Gemini 通道(云端 4-11 秒)形成"快慢双通道"架构。</blockquote>
+
+<h3>4.8.1 数据结构</h3>
+<pre>
+Suggestion.MagicCue {
+    prompt: String              ← chip 文案(如 "Call" / "Open map")
+    icon: Icon                  ← 语义图标(区别于 Gemini 的兜底图标)
+    actionIntent: PendingIntent ← ⭐ 直开应用的执行句柄
+}
+</pre>
+
+<h3>4.8.2 生成链路(反编译 MagicCueImpl + magiccue 包 9 类)</h3>
+<pre>
+updateSuggestions(aois, magicCueEnabled)
+  ├─ query = AOIs 的 ocrText join(" ")          ← 必须 OCR 出文本
+  ├─ magicCueDeferred 协程:
+  │    style = enableDynamicMagicCue? DYNAMIC : STATIC   ← flag 45834513(默认关=STATIC)
+  │    MagicCueImpl.getSuggestion(query, style)
+  │      ├─ classifier = TextClassificationManager.createTextClassificationSession()
+  │      ├─ Bundle extras = { "action-content-style": style.name() }
+  │      │    DYNAMIC 模式追加 CLASSIFICATION_TIMEOUT_MS = 3000ms
+  │      ├─ classifier.classifyText(TextClassification.Request)
+  │      │    → TextClassification(含 actions: List&lt;RemoteAction&gt; + extras["actions-intents"])
+  │      ├─ zip(actions, actionIntents) 配对
+  │      ├─ 过滤: isGoogleSearchPackage(intent) 的动作丢弃 ← 防止与 Google 搜索重复
+  │      └─ 每对 → new Suggestion.MagicCue(title, icon, actionIntent)
+  └─ magicCueSuggestionsFlow.setValue(chips)
+       DYNAMIC 模式外面再套 500ms 超时(超时取消任务)
+</pre>
+
+<h3>4.8.3 MagicCue 的模型:三层全是本地,且不是 LLM</h3>
+<table>
+<tr><th>层</th><th>类型</th><th>作用</th><th>耗时</th><th>当前状态</th></tr>
+<tr><td><b>①平台 TextClassifier</b></td><td>正则/规则引擎(AOSP 内置)</td><td>识别电话/邮件/URL/日期/地址</td><td>~20ms</td><td class="ok">✅ 在跑("return system response")</td></tr>
+<tr><td><b>②AIAI ML 增强</b></td><td>端侧小模型(AICore feature <b>2004</b>)</td><td>生成 RemoteAction(动作建议)</td><td>—</td><td class="bad">❌ 未下发 → "No RemoteAction found"</td></tr>
+<tr><td><b>③PixelSpoon</b></td><td>动作编排层</td><td>实体+动作打包 RemoteAction+intent</td><td>—</td><td class="half">🟡 在跑但②层无输入 → 输出空</td></tr>
+</table>
+<p><b>与 Gemini 通道对比:</b></p>
+<table>
+<tr><th></th><th>MagicCue</th><th>Gemini</th></tr>
+<tr><td>模型类型</td><td>规则引擎 + 端侧小模型(2004)</td><td>云端 Gemini 2.5 Legion / 端侧 ODML</td></tr>
+<tr><td>推理位置</td><td><b>100% 本机</b>(AIAI 进程,Binder IPC)</td><td>云端 privatearatea / AICore 端侧</td></tr>
+<tr><td>网络需求</td><td><b>零</b></td><td>每次都要(云端路径)</td></tr>
+<tr><td>耗时</td><td>20ms</td><td>4-11 秒</td></tr>
+<tr><td>输出</td><td>固定动作(电话→拨号/地址→导航)</td><td>自由文本建议</td></tr>
+<tr><td>执行</td><td><b>PendingIntent 本地直开 App</b></td><td>RobinKit→Assistant 云端</td></tr>
+<tr><td>当前状态</td><td class="bad">❌ 2004 模型缺</td><td class="ok">✅ 网络方案下正常</td></tr>
+</table>
+<p><b>"修好网络 Gemini 出了但 MagicCue 依旧空"的原因:</b>MagicCue 不依赖网络!它卡的是 feature 2004 的模型下发(需要一次能到 Google 的网络让 AICore 注册表同步+下载,<b>之后永久离线可用</b>)。</p>
+
+<h3>4.8.4 合并算法(syncSuggestions,反编译实证)</h3>
+<pre>
+syncSuggestions(currentMagicCue, currentGemini, magicCueChanged) {
+    if (magicCueChanged) clearSuggestions();          // 新选区先清空
+
+    newMagicCuePart = take(currentMagicCue, 2);        // ⭐ MagicCue 上限 2
+    remainingCapacity = 3 - newMagicCuePart.size();    // ⭐ 总上限 3
+    newGeminiPart = remainingCapacity > 0
+        ? take(currentGemini, remainingCapacity)       // Gemini 只拿剩余额度
+        : emptyList();
+
+    if (magicCueChanged) {                            // MagicCue 到达 → 全量重建
+        updateSuggestions(newMagicCuePart + newGeminiPart);   // ⭐ MagicCue 排前面
+    } else {                                          // 仅 Gemini 更新(异步晚到)
+        list = 当前列表拷贝;
+        while (list.size() > mcCount) 移除尾部;        // 掐掉旧 Gemini
+        list.addAll(newGeminiPart);                    // 换上新 Gemini
+        updateSuggestions(list);                       // MagicCue 位置不动
+    }
+}
+</pre>
+<p><b>关键规则:</b></p>
+<ul>
+<li><b>MagicCue 优先</b>:实体动作排 chips 行前面,Gemini 填剩余位</li>
+<li><b>2+1 或 1+2 或 0+3</b>:MagicCue 拿 2 席,Gemini 补到 3</li>
+<li><b>分阶段到达</b>:MagicCue(20ms)先占位;Gemini(4-11s)晚到只替换尾部,不动 MagicCue——这就是实测中"先看到实体 chips、后看到 Gemini chips 淡入"的原因(stagger 动画+分阶段合并)</li>
+<li>双去重:云端 prompt 的 MagicCue 专属条款(§4.7)+ 本地 isGoogleSearchPackage 过滤</li>
+</ul>
+
+<h3>4.8.5 点击执行(onSuggestionClicked 双路分发)</h3>
+<pre>
+点击 chip
+  ├─ instanceof MagicCue:
+  │    sendPendingIntentAndFinish(actionIntent)
+  │      ├─ ActivityOptions.setPendingIntentBackgroundActivityStartMode(3)
+  │      ├─ intent.send(...)            ← ⭐ 本地直接 fire,零网络
+  │      └─ clearSelectionAndFinish(ACTION_COMPLETED)
+  │
+  └─ instanceof Gemini:
+       sendPrompt(prompt, tool) → RobinKit gRPC → Assistant 云端解析执行
+</pre>
+<p>isMagicCue() = instanceof 判断;日志埋点区分 MAGICCUE_CHIP vs ACTION_SUGGESTION。</p>
+
+<!-- ══════════════════ 4.9 晃一晃(wiggle)检测算法 ══════════════════ -->
+<h2 id="s4e">4.9 晃一晃(Wiggle)检测算法与灵敏度档位</h2>
+
+<h3>4.9.1 架构分层(反编译实证)</h3>
+<pre>
+鼠标移动事件
+   │
+   ▼
+SystemUI 的 ContextualCursor 服务(系统层检测器,持有算法)
+   │  绑定接口: com.google.android.systemui.contextualcursor.BIND_STATUS_SERVICE
+   ▼
+Magic Pointer app(读取检测结果 + 管理设置)
+   ├─ ContextualCursorSettingsUtil: 读写系统设置
+   │    getWiggleSpeed()  → Settings.Secure.getInt("contextual_cursor_speed", 2)
+   │    setWiggleSpeed()  → 校验 0-3 后写入同一键
+   ├─ GPointerFeaturesConstants:
+   │    "contextual_cursor_speed"           ← 灵敏度档位键
+   │    "contextual_cursor_mouse_entrypoint" ← 总开关键
+   └─ ShakeInterventionController: 触发/解除计数(proto 持久化)
+        UiFlags Phenotype: shakeInterventionTriggerCount / WindowMillis / MistriggerWindowMillis
+</pre>
+<p>检测算法本体在 SystemUI 进程(不在 Magic Pointer APK);运行时心跳日志 <code>wiggle hb moves=… legs=… dir=… phase=… reject=…</code> 由它发出。算法细节来自同源移植版(WiggleRecognizer v4,1:1 算法结构)。</p>
+
+<h3>4.9.2 检测算法:候选引擎 + 9 个特征门</h3>
+<h4>候选引擎(x 轴折返 + 迟滞)</h4>
+<pre>
+连续鼠标点流 → 方向跟踪(左/右) → 极值点检测
+  折返判定: |极值-当前点| ≥ 8px(迟滞防抖) → 切段,方向翻转
+按键通道: 任何按键/滚轮事件 = 硬复位(手势与点击/拖拽天然正交)
+          按住期间的移动不参与;手势窗口内不得含按键时间戳
+</pre>
+
+<h4>激活门(9 门串联,全过才触发)</h4>
+<table>
+<tr><th>门</th><th>判什么</th><th>实现</th></tr>
+<tr><td>F7 段数</td><td><b>4 段</b> = 2 个完整来回(固定)</td><td>计数段(幅值达标)取最近 4 条</td></tr>
+<tr><td>PCA 主轴</td><td>手势主方向</td><td>质心+2×2 协方差特征分解</td></tr>
+<tr><td><b>F9 倾斜角</b></td><td>只认<b>近水平</b>晃</td><td>主轴与水平夹角 &lt; maxAxisTiltDeg</td></tr>
+<tr><td>p 重分段</td><td>斜晃校正</td><td>投影到主轴后按迟滞重新切段</td></tr>
+<tr><td><b>F1 段幅</b></td><td>每段横移够长</td><td>amp ≥ minLegAmplitudePx</td></tr>
+<tr><td><b>F3 折返速度</b></td><td>折返要"干脆"</td><td>折返点邻域(≤100px 弦长)速度 ≥ minLegSpeedPxS</td></tr>
+<tr><td><b>F4 折返角</b></td><td>真晃≈180°锐折返</td><td>折返点前后回看 60px 量夹角 ≥ minCornerAngleDeg</td></tr>
+<tr><td>F2 一致性</td><td>挡"一大趟+碎来回"</td><td>min段幅 ≥ 0.3×max段幅(固定)</td></tr>
+<tr><td>F6 侧向游移</td><td>主轴系 q 向分量</td><td>Σ|Δq|/Σ|Δp| ≤ windowVerticalRatio</td></tr>
+</table>
+<p><b>时间窗:</b>停顿 400ms 复位;手势总时长 ≤2500ms;触发后 <b>1500ms 冷却</b>(防"晃→停→再晃"翻转开关)。</p>
+
+<h3>4.9.3 灵敏度档位(核心:每档调 5 个门,8 项固定)</h3>
+<p><b>Googlebook 端(反编译):</b><code>contextual_cursor_speed</code> 值 0-3,默认 2;FTE 动画 level1-4 四档资产。</p>
+<table>
+<tr><th>档位</th><th>段幅F1(px↓)</th><th>折返速度F3(px/s↓)</th><th>倾斜角F9(°↑)</th><th>折返角F4(°↓)</th><th>游移比F6(↑)</th><th>直觉</th></tr>
+<tr><td>1 低</td><td>140</td><td>420</td><td>15</td><td>160</td><td>0.15</td><td>必须大幅、快、平、锐折返——最防误触</td></tr>
+<tr><td>2</td><td>120</td><td>350</td><td>18</td><td>155</td><td>0.18</td><td></td></tr>
+<tr><td><b>3 中</b></td><td><b>100</b></td><td><b>300</b></td><td><b>20</b></td><td><b>150</b></td><td><b>0.20</b></td><td><b>基准档</b>(PC 定档:18 人正例+33.9h 负样本,FP≤3 召回 90.5%)</td></tr>
+<tr><td>4</td><td>85</td><td>240</td><td>26</td><td>138</td><td>0.26</td><td></td></tr>
+<tr><td>5 高</td><td>70</td><td>170</td><td>34</td><td>120</td><td>0.32</td><td>小幅、慢、歪、钝折返也认——最易触发</td></tr>
+</table>
+<p><b>固定不变 8 项:</b>段数 4、迟滞 8px、邻域 100px、测角边长 60px、一致性 0.3、停顿 400ms、手势窗 2500ms、F5 带高(关闭)。</p>
+<p><b>档位调节本质:</b>只调 5 个"软阈值"(F1 幅值/F3 速度/F9 倾角/F4 折返角/F6 游移)。灵敏度高→幅值门槛低(小晃即可)、速度门槛低(慢慢晃也行)、允许更斜更钝——同时误触风险上升。档 3 是 FP≤3 约束下召回 90.5% 的量化平衡点。</p>
+
+
+<hr>
+<blockquote style="font-size:13px;">
+完整报告(含交互时序图/模块依赖图/网络覆盖矩阵等 Mermaid 图):
+<code>MagicPointer-逆向分析完整报告.html</code> |
+原始 prompt 全文: <code>cloud-prompt-full.txt</code> / <code>odml-prompt-clean.txt</code> |
+反编译产物目录: <code>.rea-work\</code>
+</blockquote>
+
+</body>
+</html>
