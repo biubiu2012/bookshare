@@ -387,7 +387,7 @@ Output Format: Return ONLY prompts separated by TABS. No labels or preamble.
 <!-- ══════════════════ 4.8 MagicCue 深度分析 ══════════════════ -->
 <h2 id="s4d">4.8 MagicCue 深度分析(完整链路)</h2>
 
-<blockquote><b>核心定性:</b>MagicCue 是<b>纯本地、零云端</b>的快速通道——识别、模型、执行全在本机,20ms 完成。与 Gemini 通道(云端 4-11 秒)形成"快慢双通道"架构。</blockquote>
+<blockquote><b>核心定性:</b>MagicCue 是<b>纯本地、零云端</b>的快速通道——识别、模型、执行全在本机,20ms 完成。与 Gemini 通道(云端 4-11 秒)形成"快慢双通道"架构。<br/><b class="ok">✅ 2026-12-10 实测:通道已激活!</b>选中邮箱地址出现 Email / Add to Contacts 直通 chips,点击实际拉起邮件选择器(见 §4.8.6 运行时实证)。激活条件不是 feature 2004,而是<b>目标应用(Gmail/Contacts)更新到可解析 intent 的版本</b>。</blockquote>
 
 <h3>4.8.1 数据结构</h3>
 <pre>
@@ -420,7 +420,7 @@ updateSuggestions(aois, magicCueEnabled)
 <h3>4.8.3 MagicCue 的模型:三层全是本地,且不是 LLM</h3>
 <table>
 <tr><th>层</th><th>类型</th><th>作用</th><th>耗时</th><th>当前状态</th></tr>
-<tr><td><b>①平台 TextClassifier</b></td><td>正则/规则引擎(AOSP 内置)</td><td>识别电话/邮件/URL/日期/地址</td><td>~20ms</td><td class="ok">✅ 在跑("return system response")</td></tr>
+<tr><td><b>①平台 TextClassifier</b></td><td>正则/规则引擎(AOSP 内置)</td><td>识别电话/邮件/URL/日期/地址</td><td>~20ms</td><td class="ok">✅ <b>已返回 RemoteAction</b>(Email/Add to Contacts;Translate 被过滤)</td></tr>
 <tr><td><b>②AIAI ML 增强</b></td><td>端侧小模型(AICore feature <b>2004</b>)</td><td>生成 RemoteAction(动作建议)</td><td>—</td><td class="bad">❌ 未下发 → "No RemoteAction found"</td></tr>
 <tr><td><b>③PixelSpoon</b></td><td>动作编排层</td><td>实体+动作打包 RemoteAction+intent</td><td>—</td><td class="half">🟡 在跑但②层无输入 → 输出空</td></tr>
 </table>
@@ -433,9 +433,14 @@ updateSuggestions(aois, magicCueEnabled)
 <tr><td>耗时</td><td>20ms</td><td>4-11 秒</td></tr>
 <tr><td>输出</td><td>固定动作(电话→拨号/地址→导航)</td><td>自由文本建议</td></tr>
 <tr><td>执行</td><td><b>PendingIntent 本地直开 App</b></td><td>RobinKit→Assistant 云端</td></tr>
-<tr><td>当前状态</td><td class="bad">❌ 2004 模型缺</td><td class="ok">✅ 网络方案下正常</td></tr>
+<tr><td>当前状态(2026-12-10)</td><td class="ok">✅ 已激活(规则层动作;2004 ML 增强仍缺)</td><td class="ok">✅ 网络方案下正常</td></tr>
 </table>
-<p><b>"修好网络 Gemini 出了但 MagicCue 依旧空"的原因:</b>MagicCue 不依赖网络!它卡的是 feature 2004 的模型下发(需要一次能到 Google 的网络让 AICore 注册表同步+下载,<b>之后永久离线可用</b>)。</p>
+<p><b>⭐ 根因修正(2026-12-10 实证):</b>此前将 MagicCue 空归因于 feature 2004 未下发——<b>不完全正确</b>。实测证明:2004/2020 至今仍然 NOT_FOUND,但 Email/Add to Contacts chips 已经出现。真正的激活条件是<b>设备上存在能解析对应 intent 的目标应用</b>:</p>
+<ul>
+<li>平台 TextClassifier(第①层规则引擎)生成动作前会验证 intent 可解析性;旧版 Gmail/Contacts 无法解析 SENDTO/INSERT → "No RemoteAction found in metadata"</li>
+<li>12-10 09:33/09:35 Finsky 静默更新 Gmail+Contacts → SENDTO mailto: 可解析(Gmail TwaActivity + Outlook 两个响应者)→ RemoteAction 立即出现</li>
+<li>feature 2004 缺失只影响<b>第②层 ML 增强动作</b>(Bishop 的 SEND_PAYMENT/PLACE_RECOMMENDATION 等),不阻塞第①层规则动作</li>
+</ul>
 
 <h3>4.8.4 合并算法(syncSuggestions,反编译实证)</h3>
 <pre>
@@ -480,65 +485,111 @@ syncSuggestions(currentMagicCue, currentGemini, magicCueChanged) {
 </pre>
 <p>isMagicCue() = instanceof 判断;日志埋点区分 MAGICCUE_CHIP vs ACTION_SUGGESTION。</p>
 
-<!-- ══════════════════ 4.9 晃一晃(wiggle)检测算法 ══════════════════ -->
-<h2 id="s4e">4.9 晃一晃(Wiggle)检测算法与灵敏度档位</h2>
-
-<h3>4.9.1 架构分层(反编译实证)</h3>
-<pre>
-鼠标移动事件
-   │
-   ▼
-SystemUI 的 ContextualCursor 服务(系统层检测器,持有算法)
-   │  绑定接口: com.google.android.systemui.contextualcursor.BIND_STATUS_SERVICE
-   ▼
-Magic Pointer app(读取检测结果 + 管理设置)
-   ├─ ContextualCursorSettingsUtil: 读写系统设置
-   │    getWiggleSpeed()  → Settings.Secure.getInt("contextual_cursor_speed", 2)
-   │    setWiggleSpeed()  → 校验 0-3 后写入同一键
-   ├─ GPointerFeaturesConstants:
-   │    "contextual_cursor_speed"           ← 灵敏度档位键
-   │    "contextual_cursor_mouse_entrypoint" ← 总开关键
-   └─ ShakeInterventionController: 触发/解除计数(proto 持久化)
-        UiFlags Phenotype: shakeInterventionTriggerCount / WindowMillis / MistriggerWindowMillis
-</pre>
-<p>检测算法本体在 SystemUI 进程(不在 Magic Pointer APK);运行时心跳日志 <code>wiggle hb moves=… legs=… dir=… phase=… reject=…</code> 由它发出。算法细节来自同源移植版(WiggleRecognizer v4,1:1 算法结构)。</p>
-
-<h3>4.9.2 检测算法:候选引擎 + 9 个特征门</h3>
-<h4>候选引擎(x 轴折返 + 迟滞)</h4>
-<pre>
-连续鼠标点流 → 方向跟踪(左/右) → 极值点检测
-  折返判定: |极值-当前点| ≥ 8px(迟滞防抖) → 切段,方向翻转
-按键通道: 任何按键/滚轮事件 = 硬复位(手势与点击/拖拽天然正交)
-          按住期间的移动不参与;手势窗口内不得含按键时间戳
-</pre>
-
-<h4>激活门(9 门串联,全过才触发)</h4>
+<h3>4.8.6 运行时激活实证(2026-12-10 日志)</h3>
+<h4>时间线(设备日志 + dumpsys 交叉验证)</h4>
 <table>
-<tr><th>门</th><th>判什么</th><th>实现</th></tr>
-<tr><td>F7 段数</td><td><b>4 段</b> = 2 个完整来回(固定)</td><td>计数段(幅值达标)取最近 4 条</td></tr>
-<tr><td>PCA 主轴</td><td>手势主方向</td><td>质心+2×2 协方差特征分解</td></tr>
-<tr><td><b>F9 倾斜角</b></td><td>只认<b>近水平</b>晃</td><td>主轴与水平夹角 &lt; maxAxisTiltDeg</td></tr>
-<tr><td>p 重分段</td><td>斜晃校正</td><td>投影到主轴后按迟滞重新切段</td></tr>
-<tr><td><b>F1 段幅</b></td><td>每段横移够长</td><td>amp ≥ minLegAmplitudePx</td></tr>
-<tr><td><b>F3 折返速度</b></td><td>折返要"干脆"</td><td>折返点邻域(≤100px 弦长)速度 ≥ minLegSpeedPxS</td></tr>
-<tr><td><b>F4 折返角</b></td><td>真晃≈180°锐折返</td><td>折返点前后回看 60px 量夹角 ≥ minCornerAngleDeg</td></tr>
-<tr><td>F2 一致性</td><td>挡"一大趟+碎来回"</td><td>min段幅 ≥ 0.3×max段幅(固定)</td></tr>
-<tr><td>F6 侧向游移</td><td>主轴系 q 向分量</td><td>Σ|Δq|/Σ|Δp| ≤ windowVerticalRatio</td></tr>
+<tr><th>时刻</th><th>事件</th><th>日志证据</th></tr>
+<tr><td>09:33:26</td><td>Gmail 静默更新完成</td><td>Finsky onReviveDownload;<code>dumpsys package com.google.android.gm</code> lastUpdateTime</td></tr>
+<tr><td>09:35:05</td><td>Contacts 静默更新完成</td><td>Finsky files_to_download=[com.google.android.contacts.apk(3.27MB)]</td></tr>
+<tr><td>09:41:02</td><td>框选邮箱 → classifyText</td><td><code>Calling textClassifier.classifyText...</code></td></tr>
+<tr><td><b>09:41:19</b></td><td><b>点击 Email chip → PendingIntent 实际执行</b></td><td><code>START u10 {act=android.intent.action.SENDTO dat=mailto:…} from uid 1030101 (com.google.android.as)</code> → ResolverActivity(Gmail/Outlook 二选一)</td></tr>
+<tr><td>10:06:14</td><td>框选(含错字)→ Translate 动作被过滤</td><td><code>Action filtered out: title=Translate, … cmp=com.google.android.googlequicksearchbox/.ImplicitTranslateSearchE…</code> ← isGoogleSearchPackage 过滤器首次实际工作</td></tr>
+<tr><td>10:06:42 / 10:23:01</td><td>正确邮箱 → Email + Add to Contacts 稳定产出</td><td><code>MagicCue Query: Q543742741@qq.com</code> + system response(无 filtered = 动作全部放行)</td></tr>
+<tr><td>10:24:23</td><td>feature 2004/2020 仍 NOT_FOUND(持续)</td><td><code>606-FEATURE_NOT_FOUND</code> —— 但不影响规则层动作</td></tr>
 </table>
-<p><b>时间窗:</b>停顿 400ms 复位;手势总时长 ≤2500ms;触发后 <b>1500ms 冷却</b>(防"晃→停→再晃"翻转开关)。</p>
+<h4>三个关键确认</h4>
+<ul>
+<li><b>PendingIntent 执行身份</b>:START 日志的 from uid = <b>1030101(com.google.android.as)</b>——actionIntent 由 AIAI 创建、以 AIAI 身份 fire,与 §4.8.5 反编译的 sendPendingIntentAndFinish 完全吻合</li>
+<li><b>动作可解析性 = 硬前提</b>:SENDTO mailto: 现有 2 个响应者(Gmail TwaActivity / Outlook ComposeLauncher),故弹 ResolverActivity;若无任何响应者则动作根本不会生成</li>
+<li><b>PersonalContextBridge 活跃</b>:system_server 的 textclassifier.personalcontext 组件参与分类(个人上下文桥),纯本地</li>
+</ul>
 
-<h3>4.9.3 灵敏度档位(核心:每档调 5 个门,8 项固定)</h3>
-<p><b>Googlebook 端(反编译):</b><code>contextual_cursor_speed</code> 值 0-3,默认 2;FTE 动画 level1-4 四档资产。</p>
+<!-- ══════════════════ 4.9 晃一晃(wiggle)检测算法(Google 原生实现) ══════════════════ -->
+<h2 id="s4e">4.9 晃一晃(Wiggle)检测算法与灵敏度档位 —— Google 原生实现</h2>
+
+<blockquote><b>来源声明:</b>本节全部基于 Google 官方代码逆向——检测器实体位于 <b>SystemUI(SystemUITitan.apk, /system_ext/priv-app)</b> 的
+<code>com.android.systemui.contextualcursor</code> 包,核心 158 行反编译产物 <code>detector-core.java</code> + <code>linearity.java</code> + <code>sp-init.java</code> + <code>gds-clinit.java</code>(smali 逐寄存器核对),运行时参数取自设备 <code>device_config</code>/<code>settings get secure</code> 实测。<b>与鸿蒙移植版无关。</b></blockquote>
+
+<h3>4.9.1 架构定位(运行时 dumpsys 实证)</h3>
+<pre>
+服务: com.android.systemui/com.google.android.systemui.contextualcursor.ui.app.ContextualCursorService
+进程: com.android.systemui (pid 1322, u0) ← 检测在系统进程,不在 Magic Pointer
+绑定: Magic Pointer(u10) 经 BIND_STATUS_SERVICE 权限跨用户绑定
+APK : /system_ext/priv-app/SystemUITitan/SystemUITitan.apk (53MB)
+
+数据流水线(GestureDetectionInteractor.startDetection):
+  cursorInteractor.cursorPositions(光标位置 Flow)
+    → filterNotNull
+    → runningFold(HarnessState, accumulator)   ← ⭐ 检测算法本体(detector-core.java)
+    → map → filterNotNull → withIndex
+    → collect → listeners(通知 Magic Pointer 唤起)
+</pre>
+<p>关键类:<code>GestureDetectionState</code>(算法状态机+8 组档位常量)、<code>GestureDetectionInteractor</code>(流水线+门控)、<code>GestureDetectionRepository</code>(DeviceConfig 同步)、<code>GestureDetectionParameters</code>(时间门参数)。</p>
+
+<h3>4.9.2 检测算法七步(反编译 158 行全文归纳)</h3>
 <table>
-<tr><th>档位</th><th>段幅F1(px↓)</th><th>折返速度F3(px/s↓)</th><th>倾斜角F9(°↑)</th><th>折返角F4(°↓)</th><th>游移比F6(↑)</th><th>直觉</th></tr>
-<tr><td>1 低</td><td>140</td><td>420</td><td>15</td><td>160</td><td>0.15</td><td>必须大幅、快、平、锐折返——最防误触</td></tr>
-<tr><td>2</td><td>120</td><td>350</td><td>18</td><td>155</td><td>0.18</td><td></td></tr>
-<tr><td><b>3 中</b></td><td><b>100</b></td><td><b>300</b></td><td><b>20</b></td><td><b>150</b></td><td><b>0.20</b></td><td><b>基准档</b>(PC 定档:18 人正例+33.9h 负样本,FP≤3 召回 90.5%)</td></tr>
-<tr><td>4</td><td>85</td><td>240</td><td>26</td><td>138</td><td>0.26</td><td></td></tr>
-<tr><td>5 高</td><td>70</td><td>170</td><td>34</td><td>120</td><td>0.32</td><td>小幅、慢、歪、钝折返也认——最易触发</td></tr>
+<tr><th>步</th><th>逻辑</th><th>代码证据</th></tr>
+<tr><td>① 门控重置</td><td>点击类 action(action==12)/CLICK_OR_DRAG_ACTIONS → 忽略 postClickIgnoreMs;空闲超 idleThresholdMs → 忽略 idleIgnoreForwardMs;<b>显示器切换/输入源切换(鼠标↔触控板)/冷却期内 → detector.reset() 直接不检测</b></td><td>detector-core L25-49</td></tr>
+<tr><td>② 档位选参</td><td>source==1048584(SOURCE_TOUCHPAD)→ LEVEL_x_TOUCHPAD;否则 → LEVEL_x_MOUSE;x = sensitivity StateFlow(0-3,读 Settings.Secure "contextual_cursor_speed")</td><td>L55-76</td></tr>
+<tr><td>③ 坐标归一</td><td>x、y 各除以 displayDensity → <b>DIP 单位</b>(跨分辨率/跨屏一致)</td><td>L77-78</td></tr>
+<tr><td>④ 角度泄漏</td><td><code>smoothedAngle ×= exp(-Δt / timescaleMs)</code> —— 累计转角随时间<b>指数衰减</b>,停止晃动角度会"漏光"</td><td>L80-90</td></tr>
+<tr><td>⑤  waypoint 提取</td><td>与上一 waypoint 位移² ≥ minLengthScaleDipSquared 才算"一段":<br/>· 段用时 ≤100ms(快)→ 位移向量写入 <b>6 槽 PCA 环形缓冲</b>,waypoint 前移(prev2←prev1←当前)<br/>· 段用时 &gt;100ms(慢)→ <b>清空 PCA 缓冲+prev2</b>(慢速游走不算晃,重新累计)</td><td>L91-131(100ms 硬编码)</td></tr>
+<tr><td>⑥ 转角累计</td><td>有 prev2 时:<code>Δθ = |atan2(cross(v1,v2), dot(v1,v2))| × 57.2958 × linearity</code>,累加进 smoothedAngle。<b>linearity = (λ1-λ2)/(λ1+λ2)</b>(6 样本位移协方差矩阵特征值差/迹;缓冲不满 6 恒为 1.0)——轨迹越"直来直去"权重越高,画圈/乱动被打折</td><td>L112-117 + linearity.java</td></tr>
+<tr><td>⑦ 触发判定</td><td><code>smoothedAngle ≥ thresholdAngleDeg</code> → 触发!reset + 进入 cooldownMs 冷却 + 记录 triggeredPosition(在此位置唤起 Magic Pointer)</td><td>L148-157</td></tr>
 </table>
-<p><b>固定不变 8 项:</b>段数 4、迟滞 8px、邻域 100px、测角边长 60px、一致性 0.3、停顿 400ms、手势窗 2500ms、F5 带高(关闭)。</p>
-<p><b>档位调节本质:</b>只调 5 个"软阈值"(F1 幅值/F3 速度/F9 倾角/F4 折返角/F6 游移)。灵敏度高→幅值门槛低(小晃即可)、速度门槛低(慢慢晃也行)、允许更斜更钝——同时误触风险上升。档 3 是 FP≤3 约束下召回 90.5% 的量化平衡点。</p>
+<p><b>一句话:这是一个"带指数泄漏的加权累计转角"检测器</b>——每次快速(≤100ms)且够长(≥minLengthScaleDip)的直线移动记为一个 waypoint;相邻 waypoint 的方向变化角(按 PCA 线性度加权)不断累加,同时按时间指数泄漏;累计角越过阈值即判为晃动。</p>
+
+<h3>4.9.3 八组档位常量(&lt;clinit&gt; smali 逐寄存器解码,构造序 = 角度/长度/时间常数)</h3>
+<table>
+<tr><th>档位(Settings "contextual_cursor_speed")</th><th>设备</th><th>thresholdAngleDeg(累计转角阈值)</th><th>minLengthScaleDip(单段最短位移)</th><th>timescaleMs(角度泄漏时间常数)</th></tr>
+<tr><td><b>0(最低)</b></td><td>鼠标</td><td><b>996°</b>(≈5.5 个干净折返)</td><td>57 dip</td><td>500 ms</td></tr>
+<tr><td>0</td><td>触控板</td><td>996°</td><td>50 dip</td><td>600 ms</td></tr>
+<tr><td><b>1</b></td><td>鼠标</td><td>900°</td><td>39 dip</td><td>660 ms</td></tr>
+<tr><td>1</td><td>触控板</td><td>900°</td><td>32 dip</td><td>760 ms</td></tr>
+<tr><td><b>2(出厂默认)</b></td><td>鼠标</td><td>730°</td><td>22 dip</td><td>770 ms</td></tr>
+<tr><td>2</td><td>触控板</td><td>730°</td><td>15 dip</td><td>870 ms</td></tr>
+<tr><td><b>3(最高)</b></td><td>鼠标</td><td><b>650°</b>(≈3.6 个折返)</td><td>15 dip</td><td>850 ms</td></tr>
+<tr><td>3</td><td>触控板</td><td>650°</td><td>8 dip</td><td>950 ms</td></tr>
+</table>
+<p><b>档位对算法的影响(三个自由度同向放松):</b></p>
+<ul>
+<li><b>转角阈值 996°→650°</b>:高档位需要累计的总转角少 35%——折返次数更少即可触发</li>
+<li><b>单段位移 57→15 dip(鼠标)/50→8 dip(触控板)</b>:高档位小幅晃动也被记为有效 waypoint——手腕轻抖即可</li>
+<li><b>泄漏时间常数 500→850ms(鼠标)/600→950ms(触控板)</b>:高档位角度衰减慢 70%——晃得断断续续也能攒够</li>
+<li><b>触控板与鼠标分开设参</b>:触控板的长度阈值每档都更小(触控板物理行程短),但时间常数更长(补偿慢速)</li>
+<li>不变量:每段必须 ≤100ms(速度门,硬编码)、PCA 缓冲 6 槽、冷却/空闲门由 DeviceConfig 控制</li>
+</ul>
+
+<h3>4.9.4 时间门参数(DeviceConfig 运行时实测,namespace systemui)</h3>
+<table>
+<tr><th>键</th><th>实测值</th><th>作用</th></tr>
+<tr><td>contextual_cursor_gesture_cooldown_ms</td><td><b>1000</b></td><td>触发后冷却 1 秒(防连发)</td></tr>
+<tr><td>contextual_cursor_gesture_idle_threshold_ms</td><td><b>15000</b></td><td>15 秒无光标样本 = 空闲</td></tr>
+<tr><td>contextual_cursor_gesture_idle_ignore_forward_ms</td><td><b>2000</b></td><td>空闲恢复后 2 秒不检测(防唤醒第一下误触)</td></tr>
+<tr><td>contextual_cursor_gesture_post_click_ignore_ms</td><td><b>300</b></td><td>点击后 300ms 不检测(防点击抖动误触)</td></tr>
+<tr><td>contextual_cursor_gesture_logging_for_feedback</td><td>false</td><td>反馈日志开关</td></tr>
+<tr><td>contextual_cursor_gesture_use_v3</td><td><b>false</b></td><td>⭐ v3 实验算法未启用——当前跑的就是 §4.9.2 的 PCA 累计转角算法</td></tr>
+</table>
+<p>本机当前状态(实测):<code>contextual_cursor_speed=3</code>(最高档)、<code>contextual_cursor_mouse_entrypoint=1</code>(晃动入口开)、<code>use_contextual_cursor=1</code>、<code>ineligible_to_use_contextual_cursor=0</code>。</p>
+
+<h3>4.9.5 算法演化痕迹(v2/v3 配置在服务端,代码未落地本 build)</h3>
+<p>DeviceConfig 里还残留两代实验参数(SystemUITitan 中无对应类,use_v3=false):</p>
+<ul>
+<li><b>v2</b>(路径特征算法):min_path_length_dip(level0 鼠标 160→level3 40)、min_peak_speed_dipms(0.4→0.1)、min_turn_count(4→2)、max_turn_cosine(-0.75→-0.5,即折返角≥138°→120°)、window_size_ms=600——按"总路径长+峰速+折返数+折返余弦"判定,触控板/鼠标分参</li>
+<li><b>v3</b>(置信度算法):trigger_threshold 0.95/0.85/0.75/0.65 四档——输出归一化置信度分数,档位即分数线</li>
+</ul>
+<p>三代同堂说明 Google 仍在迭代晃动检测;当前量产版 = PCA 累计转角(代码内硬编码 8 组常量,服务端只能调时间门,不能调档位阈值)。</p>
+
+<h3>4.9.6 触发后的联动</h3>
+<pre>
+smoothedAngle ≥ threshold
+  → HarnessState.triggeredPosition = 当前光标位置
+  → listeners 回调(Magic Pointer CCClient,日志 "ContextualCursorService connected")
+  → Magic Pointer 以 triggeredPosition 为锚点唤起(ENTRY_POINT_CURSOR_SHAKE + extra_cursor_x/y)
+  → cooldownUntil = now + 1000ms(冷却期内再晃无效)
+  → ShakeInterventionController.recordTrigger()(计数,用于"要不要弹干预引导"——
+     Phenotype flags: shakeInterventionWindowMillis / TriggerCount / MistriggerWindowMillis)
+</pre>
 
 
 <hr>
